@@ -54,13 +54,15 @@ func (h *Host) currentAuthManager() *coreauth.Manager {
 
 func (h *Host) callHostAuthList(ctx context.Context, request []byte) ([]byte, error) {
 	_ = ctx
+	var req struct {
+		IncludeAPIKeys bool `json:"include_api_keys"`
+	}
 	if len(bytesTrimSpace(request)) > 0 {
-		var req map[string]any
 		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 			return nil, fmt.Errorf("decode host auth list request: %w", errUnmarshal)
 		}
 	}
-	entries, errList := h.listAuthFiles()
+	entries, errList := h.listAuthFilesIncludingAPIKeys(req.IncludeAPIKeys)
 	if errList != nil {
 		return nil, errList
 	}
@@ -207,12 +209,23 @@ func buildHostAuthModels(auth *coreauth.Auth, reg *registry.ModelRegistry) plugi
 }
 
 func (h *Host) listAuthFiles() ([]pluginapi.HostAuthFileEntry, error) {
+	return h.listAuthFilesIncludingAPIKeys(false)
+}
+
+func (h *Host) listAuthFilesIncludingAPIKeys(includeAPIKeys bool) ([]pluginapi.HostAuthFileEntry, error) {
 	manager := h.currentAuthManager()
 	if manager != nil {
 		auths := manager.List()
 		entries := make([]pluginapi.HostAuthFileEntry, 0, len(auths))
 		for _, auth := range auths {
-			if entry := h.buildHostAuthFileEntry(auth); entry != nil {
+			var entry *pluginapi.HostAuthFileEntry
+			if includeAPIKeys {
+				entry = configAPIKeyListEntry(auth)
+			}
+			if entry == nil {
+				entry = h.buildHostAuthFileEntry(auth)
+			}
+			if entry != nil {
 				entries = append(entries, *entry)
 			}
 		}
@@ -222,6 +235,25 @@ func (h *Host) listAuthFiles() ([]pluginapi.HostAuthFileEntry, error) {
 		return entries, nil
 	}
 	return h.listAuthFilesFromDisk()
+}
+
+// Config-backed API keys are opt-in and expose only selection metadata, never
+// the raw Account value, attributes, storage, headers, or upstream URL.
+func configAPIKeyListEntry(auth *coreauth.Auth) *pluginapi.HostAuthFileEntry {
+	if auth == nil || auth.ID == "" || auth.AuthKind() != coreauth.AuthKindAPIKey || auth.AuthSourceKind() != coreauth.AuthSourceConfig {
+		return nil
+	}
+	auth.EnsureIndex()
+	name := strings.TrimSpace(auth.FileName)
+	if name == "" {
+		name = auth.ID
+	}
+	return &pluginapi.HostAuthFileEntry{
+		ID: auth.ID, AuthIndex: auth.Index, Name: name,
+		Provider: strings.TrimSpace(auth.Provider), Type: strings.TrimSpace(auth.Provider),
+		Label: auth.Label, Status: string(auth.Status), Disabled: auth.Disabled,
+		Unavailable: auth.Unavailable, RuntimeOnly: true, Source: "config", AccountType: "api_key",
+	}
 }
 
 func (h *Host) listAuthFilesFromDisk() ([]pluginapi.HostAuthFileEntry, error) {
